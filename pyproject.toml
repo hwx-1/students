@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "syu-electives"
+version = "0.3.0"
+description = "沈阳大学强智教务系统公选课多账号本地监控台"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+  "beautifulsoup4>=4.12,<5",
+  "ddddocr>=1.5.6,<2",
+  "fastapi>=0.116,<1",
+  "keyring>=25,<26",
+  "openpyxl>=3.1,<4",
+  "Pillow>=10,<13",
+  "PyYAML>=6,<7",
+  "requests>=2.32,<3",
+  # macOS 自带 Python 3.9 链接 LibreSSL；urllib3 2.x 会持续发出兼容警告。
+  "urllib3>=1.26,<2",
+  "uvicorn[standard]>=0.35,<1",
+]
+
+[project.optional-dependencies]
+dev = ["httpx>=0.28,<1", "pytest>=8,<9"]
+
+[project.scripts]
+syu-electives = "syu_electives.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.setuptools.packages.find]
+include = ["syu_electives*"]
+exclude = ["web*", "tests*"]
