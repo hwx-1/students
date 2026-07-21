@@ -20,6 +20,7 @@ COURSE_LIST_PATH = "/jsxsd/xsxkkc/xsxkGgxxkxk"
 SELECT_CAPTCHA_PATH = "/jsxsd/sys/kaptcha/handleRequestInternal"
 SELECT_PATH = "/jsxsd/xsxkkc/ggxxkxkOper"
 SELECTION_RESULT_PATH = "/jsxsd/xsxkjg/comeInXkXx"
+TIMETABLE_PATH = "/jsxsd/xskb/xskb_list.do"
 
 
 def normalize_base_url(value: str) -> str:
@@ -463,23 +464,70 @@ class QiangzhiClient:
         success = success_value is True or str(success_value).lower() in ("true", "1")
         return SelectionResult(success=success, message=_safe_message(payload), payload=payload)
 
-    def verify_selected(self, course: Course) -> Optional[bool]:
-        """返回 True/False；结果页不可用时返回 None。"""
+    @staticmethod
+    def _verify_course_html(
+        html: str,
+        course: Course,
+        page_markers: Tuple[str, ...],
+    ) -> Optional[bool]:
+        """Return False only when the HTML is recognizably a complete result page."""
+        text = normalize_text(html)
+        if not text:
+            return None
+        if course.teaching_class_id and normalize_text(course.teaching_class_id) in text:
+            return True
+        signals = [course.course_code, course.name, course.teacher]
+        matched = sum(
+            1
+            for signal in signals
+            if signal and normalize_text(signal) in text
+        )
+        if matched >= 2:
+            return True
+        normalized_markers = (normalize_text(marker) for marker in page_markers)
+        if any(marker and marker in text for marker in normalized_markers):
+            return False
+        return None
+
+    def _verify_course_page(
+        self,
+        path: str,
+        course: Course,
+        page_markers: Tuple[str, ...],
+    ) -> Optional[bool]:
         try:
-            response = self._request("GET", SELECTION_RESULT_PATH)
+            response = self._request("GET", path)
         except ApiError:
             return None
         self._ensure_authenticated(response)
         if response.status_code != 200 or self._looks_like_login(response):
             return None
-        text = normalize_text(response.text)
-        if not text or "选课" not in response.text:
-            return None
-        if course.teaching_class_id and normalize_text(course.teaching_class_id) in text:
+        return self._verify_course_html(response.text, course, page_markers)
+
+    def verify_selected(self, course: Course) -> Optional[bool]:
+        """Cross-check the selection result and timetable.
+
+        True means either source contains the course. False requires both sources
+        to be recognizable and explicitly absent. Any unavailable or unknown
+        page keeps the result inconclusive (None), preventing a duplicate submit.
+        """
+        result_page = self._verify_course_page(
+            SELECTION_RESULT_PATH,
+            course,
+            ("选课结果", "课程编号", "课程名称", "退选", "暂无数据", "没有查询到"),
+        )
+        if result_page is True:
             return True
-        signals = [course.course_code, course.name, course.teacher]
-        matched = sum(1 for signal in signals if signal and normalize_text(signal) in text)
-        return matched >= 2
+        timetable = self._verify_course_page(
+            TIMETABLE_PATH,
+            course,
+            ("学生课表", "我的课表", "课程表", "星期一", "节次", "暂无数据"),
+        )
+        if timetable is True:
+            return True
+        if result_page is False and timetable is False:
+            return False
+        return None
 
     def close(self) -> None:
         self.session.close()

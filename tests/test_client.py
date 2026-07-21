@@ -1,5 +1,6 @@
 from syu_electives.client import QiangzhiClient, generate_encoded
-from syu_electives.models import SelectionRound
+from syu_electives.models import Course, SelectionRound
+from syu_electives.monitor import CAPTCHA_TOKENS
 
 
 def javascript_reference(data_str: str, account: str, password: str) -> str:
@@ -64,3 +65,81 @@ def test_round_parser_uses_full_table_row_name():
             "/jsxsd/xsxk/xsxk_index?jx0502zbid=ROUND123",
         )
     ]
+
+
+def make_verify_course():
+    return Course.from_api(
+        {
+            "jx0404id": "CLASS-31007005",
+            "kch": "31007005",
+            "kcmc": "中华优秀传统文化（思政类）",
+            "skls": "测试教师",
+            "sksj": "星期一 1-2节",
+        }
+    )
+
+
+class VerifyResponse:
+    status_code = 200
+    headers = {"Content-Type": "text/html"}
+
+    def __init__(self, text):
+        self.text = text
+
+
+def make_verify_client(pages):
+    client = QiangzhiClient.__new__(QiangzhiClient)
+    client._request = lambda _method, path, **_kwargs: VerifyResponse(pages[path])
+    client._ensure_authenticated = lambda _response: None
+    client._looks_like_login = lambda _response: False
+    return client
+
+
+def test_verify_selected_accepts_result_page_without_literal_selection_word():
+    from syu_electives.client import SELECTION_RESULT_PATH, TIMETABLE_PATH
+
+    course = make_verify_course()
+    client = make_verify_client(
+        {
+            SELECTION_RESULT_PATH: "课程编号 31007005 课程名称 中华优秀传统文化（思政类） 测试教师",
+            TIMETABLE_PATH: "课程表 暂无数据",
+        }
+    )
+    assert client.verify_selected(course) is True
+
+
+def test_verify_selected_falls_back_to_timetable():
+    from syu_electives.client import SELECTION_RESULT_PATH, TIMETABLE_PATH
+
+    course = make_verify_course()
+    client = make_verify_client(
+        {
+            SELECTION_RESULT_PATH: "选课结果 暂无数据",
+            TIMETABLE_PATH: "学生课表 31007005 中华优秀传统文化（思政类）",
+        }
+    )
+    assert client.verify_selected(course) is True
+
+
+def test_verify_selected_requires_both_sources_to_confirm_absence():
+    from syu_electives.client import SELECTION_RESULT_PATH, TIMETABLE_PATH
+
+    course = make_verify_course()
+    both_empty = make_verify_client(
+        {
+            SELECTION_RESULT_PATH: "选课结果 暂无数据",
+            TIMETABLE_PATH: "学生课表 暂无数据",
+        }
+    )
+    one_unknown = make_verify_client(
+        {
+            SELECTION_RESULT_PATH: "正在加载",
+            TIMETABLE_PATH: "学生课表 暂无数据",
+        }
+    )
+    assert both_empty.verify_selected(course) is False
+    assert one_unknown.verify_selected(course) is None
+
+
+def test_kaptcha_english_error_is_classified_as_captcha_failure():
+    assert "kaptcha.incorrect" in CAPTCHA_TOKENS

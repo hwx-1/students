@@ -15,7 +15,12 @@ from .notify import notify
 from .ocr import CaptchaSolver
 
 
-CAPTCHA_TOKENS = ("验证码", "校验码")
+CAPTCHA_TOKENS = (
+    "验证码",
+    "校验码",
+    "kaptcha.incorrect",
+    "kaptcha.invalid",
+)
 FULL_TOKENS = ("已满", "人数已满", "没有余量", "无余量", "名额已满")
 ALREADY_SELECTED_TOKENS = ("已经选", "已选过", "重复选课", "已选择")
 SESSION_TOKENS = ("重新登录", "登录超时", "会话失效", "未登录")

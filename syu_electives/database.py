@@ -909,7 +909,10 @@ class DashboardDatabase:
                 UPDATE account_targets
                 SET status = 'pending', message = '', updated_at = ?
                 WHERE account_id = ?
-                  AND status NOT IN ('done', 'done_unverified', 'needs_remap', 'remap_ready')
+                  AND status NOT IN (
+                      'done', 'done_unverified', 'verifying',
+                      'needs_remap', 'remap_ready'
+                  )
                 """,
                 (utc_now(), account_id),
             )

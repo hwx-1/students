@@ -39,6 +39,7 @@ ACTIVE_MONITOR_STATES = {
 }
 MAX_ACCOUNTS = 10
 BACKOFF_SECONDS = (5.0, 10.0, 20.0, 60.0)
+VERIFY_RETRY_DELAY_SECONDS = 30.0
 
 
 class DashboardError(Exception):
@@ -1131,19 +1132,31 @@ class DashboardService:
             verification = self._verify_after_success(client, course, runtime)
             if verification is True:
                 status = "done"
-                detail = "选课成功，已在结果页确认"
+                detail = "选课成功，已在选课结果或课表中确认"
+                level = "success"
+                event_type = "selection_success"
+            elif verification is False:
+                status = "verifying"
+                detail = "接口返回成功，但结果页和课表均暂未发现；延迟复核后再决定是否重试"
+                level = "warning"
+                event_type = "selection_verifying"
             else:
                 status = "done_unverified"
-                detail = "接口返回成功，但结果页未能二次确认"
+                detail = "接口返回成功，但结果页或课表无法可靠解析；已禁止重复提交"
+                level = "warning"
+                event_type = "selection_unverified"
             self.db.update_account_target_status(account_id, teaching_class_id, status, detail)
             self._emit(
-                "success",
-                "selection_success",
+                level,
+                event_type,
                 "{}：{}".format(course.name, detail),
                 {"course_id": teaching_class_id},
                 account_id,
             )
-            notify("公选课提交成功", "{}：{}".format(course.name, detail))
+            if status == "done":
+                notify("公选课提交成功", "{}：{}".format(course.name, detail))
+            else:
+                notify("选课结果等待复核", "{}：{}".format(course.name, detail))
             return status
         if any(token in message for token in SESSION_TOKENS):
             raise SessionExpired(message)
@@ -1205,11 +1218,32 @@ class DashboardService:
                         "{} 已在结果页确认成功".format(course.name),
                         account_id=account_id,
                     )
+                elif verification is False:
+                    detail = "提交响应不明确，结果页和课表均暂未发现；延迟复核后再决定是否重试"
+                    self.db.update_account_target_status(
+                        account_id,
+                        course.teaching_class_id,
+                        "verifying",
+                        detail,
+                    )
+                    self._emit(
+                        "warning",
+                        "selection_verifying",
+                        "{}：{}".format(course.name, detail),
+                        account_id=account_id,
+                    )
                 else:
+                    detail = "提交响应不明确，复核页面也无法可靠解析；已禁止重复提交"
+                    self.db.update_account_target_status(
+                        account_id,
+                        course.teaching_class_id,
+                        "done_unverified",
+                        detail,
+                    )
                     self._emit(
                         "warning",
                         "selection_ambiguous",
-                        "{} 提交结果不明确，将先刷新状态再决定是否重试：{}".format(course.name, exc),
+                        "{}：{}（{}）".format(course.name, detail, exc),
                         account_id=account_id,
                     )
                 return
@@ -1271,12 +1305,13 @@ class DashboardService:
                 targets = self.db.list_account_targets(account_id)
                 pending = [item for item in targets if item["status"] == "pending"]
                 waiting = [item for item in targets if item["status"] == "waiting_manual"]
+                verifying = [item for item in targets if item["status"] == "verifying"]
                 terminal = [
                     item
                     for item in targets
                     if item["status"] in ("done", "done_unverified", "failed", "paused")
                 ]
-                if not pending and not waiting:
+                if not pending and not waiting and not verifying:
                     successes = [item for item in terminal if item["status"].startswith("done")]
                     failures = [item for item in terminal if item["status"] in ("failed", "paused")]
                     status = "completed" if not failures else "completed_with_errors"
@@ -1291,9 +1326,78 @@ class DashboardService:
                     return
 
                 cycle_error: Optional[Exception] = None
-                if pending:
+                for index, target in enumerate(verifying):
+                    if runtime.stop_event.is_set():
+                        break
+                    course = target["course"]
+                    try:
+                        verification = client.verify_selected(course)
+                        if verification is True:
+                            detail = "延迟复核成功，已在选课结果或课表中确认"
+                            self.db.update_account_target_status(
+                                account_id,
+                                course.teaching_class_id,
+                                "done",
+                                detail,
+                            )
+                            self._emit(
+                                "success",
+                                "selection_verified_later",
+                                "{}：{}".format(course.name, detail),
+                                account_id=account_id,
+                            )
+                            notify("公选课已确认成功", course.name)
+                        elif verification is False:
+                            try:
+                                updated = datetime.fromisoformat(str(target["updated_at"]))
+                                age = (datetime.now(updated.tzinfo) - updated).total_seconds()
+                            except (TypeError, ValueError):
+                                age = VERIFY_RETRY_DELAY_SECONDS
+                            if age >= VERIFY_RETRY_DELAY_SECONDS:
+                                detail = "选课结果和课表持续未发现该课程，恢复名额监控"
+                                self.db.update_account_target_status(
+                                    account_id,
+                                    course.teaching_class_id,
+                                    "pending",
+                                    detail,
+                                )
+                                self._emit(
+                                    "warning",
+                                    "selection_verification_absent",
+                                    "{}：{}".format(course.name, detail),
+                                    account_id=account_id,
+                                )
+                        else:
+                            detail = "复核页面暂时无法可靠解析，禁止重复提交"
+                            self.db.update_account_target_status(
+                                account_id,
+                                course.teaching_class_id,
+                                "done_unverified",
+                                detail,
+                            )
+                            self._emit(
+                                "warning",
+                                "selection_unverified",
+                                "{}：{}".format(course.name, detail),
+                                account_id=account_id,
+                            )
+                    except SessionExpired:
+                        self._emit("warning", "session_expired", "登录会话失效，正在重新登录", account_id=account_id)
+                        self._set_runtime_client(runtime, None)
+                        client = self._login_for_worker(account_id, runtime, config)
+                        if client is None:
+                            return
+                        client.enter_round(self.db.get_account_monitor(account_id).get("round_id") or config.round_id)
+                        self._set_runtime_client(runtime, client)
+                    except ApiError as exc:
+                        cycle_error = exc
+                        break
+                    if index < len(verifying) - 1:
+                        runtime.stop_event.wait(config.poll.request_spacing_seconds)
+
+                if cycle_error is None and pending:
                     self._emit("info", "poll_cycle", "开始新一轮检查，待处理 {} 门".format(len(pending)), account_id=account_id)
-                for index, target in enumerate(pending):
+                for index, target in enumerate(pending if cycle_error is None else []):
                     if runtime.stop_event.is_set():
                         break
                     original = target["course"]

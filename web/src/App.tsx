@@ -6,6 +6,7 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  CircleHelp,
   CircleStop,
   Clock3,
   Download,
@@ -69,6 +70,7 @@ const statusMeta: Record<string, { label: string; tone: string }> = {
 const targetStatusMeta: Record<string, { label: string; tone: string }> = {
   pending: { label: "等待名额", tone: "neutral" },
   waiting_manual: { label: "需要验证码", tone: "warning" },
+  verifying: { label: "等待双重复核", tone: "warning" },
   needs_remap: { label: "待重新匹配", tone: "danger" },
   remap_ready: { label: "待确认匹配", tone: "warning" },
   done: { label: "已确认成功", tone: "success" },
@@ -109,6 +111,7 @@ function App() {
   const [initialLoading, setInitialLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [principleOpen, setPrincipleOpen] = useState(false);
   const [accountModal, setAccountModal] = useState<AccountModalState | null>(null);
   const [captcha, setCaptcha] = useState<Challenge | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -232,6 +235,7 @@ function App() {
               <KeyRound size={15} /> {state.challenges.length} 项待处理
             </button>
           )}
+          <button className="principle-button" onClick={() => setPrincipleOpen(true)}><CircleHelp size={15} /> 选课原理</button>
           <div className="local-pill"><Wifi size={14} /> 仅本机可见</div>
           <button className="icon-button" onClick={() => setSettingsOpen(true)} aria-label="打开全局设置"><Settings2 size={19} /></button>
         </div>
@@ -333,6 +337,8 @@ function App() {
           }}
         />
       )}
+
+      {principleOpen && <SelectionPrincipleModal onClose={() => setPrincipleOpen(false)} />}
 
       {accountModal && (
         <AccountModal
@@ -583,6 +589,36 @@ function GlobalSettingsModal({ settings, saving, onClose, onValidate, onSave }: 
   async function validate() { setValidating(true); setValidation(""); try { await onValidate(baseUrl); setValidation("已识别强智教务系统，关键登录接口可用"); } catch (error) { setValidation(error instanceof Error ? error.message : "网址检测失败"); } finally { setValidating(false); } }
   async function submit(event: FormEvent) { event.preventDefault(); await onSave({ base_url: baseUrl, deadline: deadline.replace("T", " "), round_id: roundId, min_interval_seconds: minInterval, max_interval_seconds: maxInterval, request_spacing_seconds: settings.request_spacing_seconds, max_captcha_attempts: settings.max_captcha_attempts }); }
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><form className="modal-card settings-modal" onSubmit={(event) => void submit(event)}><div className="modal-head"><div><span className="section-kicker">共享配置</span><h2>选课中心与监控设置</h2></div><button type="button" className="icon-button" onClick={onClose} aria-label="关闭"><X size={19} /></button></div><div className="security-note"><Network size={18} /><div><strong>所有账号共享一个选课中心网址</strong><p>可粘贴系统根地址或浏览器地址栏中的完整选课中心页面。</p></div></div><label className="url-field"><span>选课中心网址</span><div className="url-input-row"><div className="input-with-icon"><Network size={16} /><input value={baseUrl} onChange={(event) => { setBaseUrl(event.target.value); setValidation(""); }} required disabled={settings.locked} placeholder="https://sdjwxt.syu.edu.cn/jsxsd/…" /></div><button type="button" className="ghost-button" onClick={() => void validate()} disabled={validating || settings.locked}>{validating ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />} 检测</button></div>{validation && <small className={validation.startsWith("已识别") ? "validation-success" : "validation-error"}>{validation}</small>}</label><div className="form-grid"><label><span>统一监控截止时间</span><div className="input-with-icon"><Clock3 size={16} /><input type="datetime-local" value={deadline} onChange={(event) => setDeadline(event.target.value)} required disabled={settings.locked} /></div></label><label><span>选课轮次 ID <em>通常自动识别</em></span><div className="input-with-icon"><BookOpen size={16} /><input value={roundId} onChange={(event) => setRoundId(event.target.value)} placeholder="留空自动选择" disabled={settings.locked} /></div></label></div><div className="interval-block"><div><span>随机轮询间隔</span><p>账号之间会自动错峰并加入少量随机抖动。</p></div><label><input type="number" min="5" max="300" step="1" value={minInterval} onChange={(event) => setMinInterval(Number(event.target.value))} disabled={settings.locked} /><span>至</span><input type="number" min="5" max="600" step="1" value={maxInterval} onChange={(event) => setMaxInterval(Number(event.target.value))} disabled={settings.locked} /><span>秒</span></label></div>{baseUrl !== settings.base_url && <div className="inline-warning"><AlertTriangle size={15} /> 修改网址会清除课程缓存，旧目标必须刷新并确认精确匹配。</div>}{settings.locked && <div className="inline-warning"><LockKeyhole size={15} /> 仍有账号运行，全部停止后才能修改全局设置。</div>}<div className="modal-actions"><button type="button" className="ghost-button" onClick={onClose}>取消</button><button className="primary-button" type="submit" disabled={saving || settings.locked}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />} 保存设置</button></div></form></div>;
+}
+
+function SelectionPrincipleModal({ onClose }: { onClose: () => void }) {
+  const steps = [
+    { number: "01", title: "独立登录", text: "每个账号单独登录教务系统并维护自己的 Cookie。登录验证码优先本机 OCR，失败后只暂停对应账号。" },
+    { number: "02", title: "解析公选课", text: "进入当前公选课轮次，自动读取全部分页；已满课程也会保留。页面展示课程编号，真正提交使用唯一的教学班 ID。" },
+    { number: "03", title: "错峰轮询", text: "按统一间隔检查每个账号的未完成目标。单个账号按优先级从上到下处理，但第一门没名额不会阻塞后面的课程。" },
+    { number: "04", title: "检测名额", text: "课程剩余名额大于 0 时才进入提交阶段。名额只是教务系统当时的快照，最终是否成功仍由服务器裁决。" },
+    { number: "05", title: "验证码与提交", text: "获取与当前会话绑定的选课验证码，OCR 识别后携带教学班 ID 提交。同一账号任何时刻只提交一门，避免重复请求。" },
+    { number: "06", title: "双重确认", text: "接口返回成功后，同时检查“选课结果查看及退选”和“本学期课表”。任一页面出现该课程，才标记为已确认成功。" },
+  ];
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section className="modal-card principle-modal" role="dialog" aria-modal="true" aria-labelledby="principle-title">
+        <div className="modal-head"><div><span className="section-kicker">工作机制</span><h2 id="principle-title">公选课是怎样被选上的</h2></div><button type="button" className="icon-button" onClick={onClose} aria-label="关闭"><X size={19} /></button></div>
+        <div className="principle-lead"><ShieldCheck size={20} /><div><strong>课巡负责发现机会并提交，教务系统始终拥有最终决定权</strong><p>程序不会绕过时间冲突、资格限制、学分上限或学校权限，也不能保证一定抢到名额。</p></div></div>
+        <div className="principle-flow">{steps.map((step) => <article key={step.number}><span>{step.number}</span><div><h3>{step.title}</h3><p>{step.text}</p></div></article>)}</div>
+        <div className="principle-rules">
+          <div><strong>人数已满</strong><span>继续低频监控，不提交</span></div>
+          <div><strong>kaptcha.incorrect</strong><span>换图重试 3 次，再进入人工验证</span></div>
+          <div><strong>网络或系统繁忙</strong><span>按 5、10、20、60 秒逐级退避</span></div>
+          <div><strong>明确冲突或限选</strong><span>停止对应课程，其他任务继续</span></div>
+          <div><strong>提交结果不明确</strong><span>先查结果页和课表，禁止立即重复提交</span></div>
+          <div><strong>两处持续未发现</strong><span>延迟复核后才恢复名额监控</span></div>
+        </div>
+        <div className="principle-footnote"><AlertTriangle size={16} /><p>显示“接口成功但未确认”时，先人工查看教务系统，不要立刻重新启动该课程。关闭浏览器不会停止后台任务，关闭本地服务才会停止。</p></div>
+        <div className="modal-actions"><button className="primary-button" type="button" onClick={onClose}><Check size={17} /> 我明白了</button></div>
+      </section>
+    </div>
+  );
 }
 
 function AccountModal({ value, saving, onClose, onSave }: { value: AccountModalState; saving: boolean; onClose: () => void; onSave: (values: Record<string, unknown>) => Promise<void> }) {
