@@ -222,6 +222,37 @@ class DashboardService:
             raise DashboardError("账号不存在", "account_missing", 404)
         return account
 
+    @staticmethod
+    def _user_is_admin(user: Optional[Dict[str, Any]]) -> bool:
+        return bool(user is not None and int(user.get("is_admin") or 0))
+
+    def _visible_accounts(self, user: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """返回指定用户可见的教务账号（管理员可见全部，普通用户仅自己的）。"""
+        accounts = self.db.list_accounts()
+        if self._user_is_admin(user):
+            return accounts
+        uid = int(user["id"]) if user else -1
+        return [
+            account for account in accounts
+            if account.get("user_id") is not None and int(account["user_id"]) == uid
+        ]
+
+    def _visible_account_ids(self, user: Optional[Dict[str, Any]] = None) -> set:
+        return {int(account["id"]) for account in self._visible_accounts(user)}
+
+    def require_account_access(
+        self, account_id: int, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """校验用户对账号的访问权限：不存在或非本人（且非管理员）则报错。"""
+        account = self._require_account(account_id)
+        if not self._user_is_admin(user):
+            uid = int(user["id"]) if user else -1
+            owner = account.get("user_id")
+            if owner is None or int(owner) != uid:
+                # 统一按不存在处理，避免泄露他人账号是否存在
+                raise DashboardError("账号不存在", "account_missing", 404)
+        return account
+
     def _runtime(self, account_id: int) -> AccountRuntime:
         with self._service_lock:
             runtime = self._runtimes.get(account_id)
@@ -288,7 +319,7 @@ class DashboardService:
         except ApiError as exc:
             raise DashboardError(str(exc), "site_validation_failed", 422) from exc
 
-    def save_settings(self, values: Dict[str, Any]) -> Dict[str, Any]:
+    def save_settings(self, values: Dict[str, Any], user: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._any_monitor_active():
             raise DashboardError("仍有账号正在监控，停止后才能修改全局设置", "global_settings_locked", 423)
         allowed = {
@@ -348,21 +379,35 @@ class DashboardService:
             )
         else:
             self._emit("info", "settings_saved", "全局监控设置已保存")
-        return self.get_state()
+        return self.get_state(user=user)
 
     # Accounts ---------------------------------------------------------------
 
-    def add_account(self, student_id: str, label: str, password: str) -> Dict[str, Any]:
+    def add_account(
+        self,
+        student_id: str,
+        label: str,
+        password: str,
+        user_id: Optional[int] = None,
+        user: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         student_id = str(student_id or "").strip()
-        label = str(label or "").strip() or "账号 {}".format(len(self.db.list_accounts()) + 1)
         if not student_id or not password:
             raise DashboardError("学号和密码不能为空", "account_fields_missing")
-        if len(self.db.list_accounts()) >= MAX_ACCOUNTS:
+        own_accounts = [
+            account
+            for account in self.db.list_accounts()
+            if account.get("user_id") is not None
+            and user_id is not None
+            and int(account["user_id"]) == int(user_id)
+        ]
+        label = str(label or "").strip() or "账号 {}".format(len(own_accounts) + 1)
+        if len(own_accounts) >= MAX_ACCOUNTS:
             raise DashboardError("最多只能添加 {} 个账号".format(MAX_ACCOUNTS), "account_limit", 409)
         if self.db.get_account_by_student_id(student_id):
             raise DashboardError("该学号已经存在", "account_duplicate", 409)
         try:
-            account = self.db.create_account(student_id, label, status="pending")
+            account = self.db.create_account(student_id, label, status="pending", user_id=user_id)
         except sqlite3.IntegrityError as exc:
             raise DashboardError("该学号已经存在", "account_duplicate", 409) from exc
         try:
@@ -373,7 +418,7 @@ class DashboardService:
         account_id = int(account["id"])
         self._emit("info", "account_added", "已添加账号，正在验证登录", account_id=account_id)
         try:
-            return self.verify_account(account_id)
+            return self.verify_account(account_id, user)
         except ApiError as exc:
             self._emit(
                 "warning",
@@ -381,7 +426,7 @@ class DashboardService:
                 "教务系统暂时不可访问，账号已保存为待验证：{}".format(exc),
                 account_id=account_id,
             )
-            return self.get_state(account_id)
+            return self.get_state(account_id, user)
 
     def update_account(
         self,
@@ -389,6 +434,7 @@ class DashboardService:
         label: Optional[str] = None,
         enabled: Optional[bool] = None,
         password: str = "",
+        user: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         account = self._require_account(account_id)
         if self._account_is_active(account_id):
@@ -409,11 +455,13 @@ class DashboardService:
             except ConfigurationError as exc:
                 raise DashboardError(str(exc), "credential_store_error", 500) from exc
             self.db.update_account(account_id, status="pending", last_verified_at="")
-            return self.verify_account(account_id)
+            return self.verify_account(account_id, user)
         self._emit("info", "account_updated", "账号设置已更新", account_id=account_id)
-        return self.get_state(account_id)
+        return self.get_state(account_id, user)
 
-    def verify_account(self, account_id: int) -> Dict[str, Any]:
+    def verify_account(
+        self, account_id: int, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         account = self._require_account(account_id)
         if self._account_is_active(account_id):
             raise DashboardError("该账号正在监控", "account_locked", 423)
@@ -426,9 +474,11 @@ class DashboardService:
             last_verified_at=utc_now(),
         )
         self._emit("success", "account_verified", "账号登录验证成功", account_id=account_id)
-        return self.get_state(account_id)
+        return self.get_state(account_id, user)
 
-    def delete_account(self, account_id: int) -> Dict[str, Any]:
+    def delete_account(
+        self, account_id: int, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         account = self._require_account(account_id)
         if self._account_is_active(account_id):
             raise DashboardError("请先停止该账号的监控", "account_locked", 423)
@@ -439,7 +489,7 @@ class DashboardService:
             pass
         self.db.delete_account(account_id)
         self._emit("warning", "account_deleted", "账号及其本地课程配置已删除")
-        return self.get_state()
+        return self.get_state(user=user)
 
     # Login and course refresh ------------------------------------------------
 
@@ -576,7 +626,9 @@ class DashboardService:
             )
         self.db.set_settings({"legacy_targets": []})
 
-    def refresh_account_courses(self, account_id: int) -> Dict[str, Any]:
+    def refresh_account_courses(
+        self, account_id: int, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         account = self._require_account(account_id)
         if self._account_is_active(account_id):
             raise DashboardError("该账号正在监控，停止后才能刷新课程", "account_locked", 423)
@@ -588,13 +640,15 @@ class DashboardService:
             self._fetch_with_client(account_id, client, config)
         finally:
             client.close()
-        return self.get_state(account_id)
+        return self.get_state(account_id, user)
 
-    def refresh_all_accounts(self) -> Dict[str, Any]:
+    def refresh_all_accounts(self, user: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._any_monitor_active():
             raise DashboardError("仍有账号正在监控", "global_settings_locked", 423)
         spacing = float(self.db.get_setting("request_spacing_seconds", 1.2))
-        accounts = [account for account in self.db.list_accounts() if account["enabled"]]
+        accounts = [
+            account for account in self._visible_accounts(user) if account["enabled"]
+        ]
         for index, account in enumerate(accounts):
             account_id = int(account["id"])
             if account["status"] != "verified":
@@ -612,11 +666,16 @@ class DashboardService:
                 )
             if index < len(accounts) - 1:
                 time.sleep(max(0.5, spacing))
-        return self.get_state()
+        return self.get_state(user=user)
 
     # Targets ----------------------------------------------------------------
 
-    def replace_targets(self, account_id: int, teaching_class_ids: List[str]) -> Dict[str, Any]:
+    def replace_targets(
+        self,
+        account_id: int,
+        teaching_class_ids: List[str],
+        user: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         self._require_account(account_id)
         if self._account_is_active(account_id):
             raise DashboardError("该账号正在监控，停止后才能修改目标", "account_locked", 423)
@@ -655,9 +714,11 @@ class DashboardService:
             "已更新 {} 门目标课程".format(len(teaching_class_ids)),
             account_id=account_id,
         )
-        return self.get_state(account_id)
+        return self.get_state(account_id, user)
 
-    def confirm_target_remaps(self, account_id: int) -> Dict[str, Any]:
+    def confirm_target_remaps(
+        self, account_id: int, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         self._require_account(account_id)
         if self._account_is_active(account_id):
             raise DashboardError("该账号正在监控", "account_locked", 423)
@@ -670,7 +731,7 @@ class DashboardService:
             "已确认 {} 门旧目标的精确匹配".format(count),
             account_id=account_id,
         )
-        return self.get_state(account_id)
+        return self.get_state(account_id, user)
 
     def _target_payloads(self, account_id: int) -> List[Dict[str, Any]]:
         payloads: List[Dict[str, Any]] = []
@@ -715,16 +776,21 @@ class DashboardService:
             payload["image_data_url"] = self._image_data_url(challenge.image)
         return payload
 
-    def list_challenges(self) -> List[Dict[str, Any]]:
+    def list_challenges(self, user: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        visible_ids = self._visible_account_ids(user) if user is not None else None
         with self._service_lock:
             challenges = list(self._challenges.values())
-        result = [self._challenge_summary(item) for item in challenges]
+        result = [
+            self._challenge_summary(item)
+            for item in challenges
+            if visible_ids is None or int(item.account_id) in visible_ids
+        ]
         existing_selection = {
             (item["account_id"], item["teaching_class_id"])
             for item in result
             if item["kind"] == "selection"
         }
-        for account in self.db.list_accounts():
+        for account in self._visible_accounts(user):
             account_id = int(account["id"])
             for target in self.db.list_account_targets(account_id):
                 course = target["course"]
@@ -745,18 +811,27 @@ class DashboardService:
                     )
         return result
 
-    def get_challenge(self, challenge_id: str) -> Dict[str, Any]:
+    def _require_challenge(
+        self, challenge_id: str, user: Optional[Dict[str, Any]] = None
+    ) -> "ManualChallenge":
         with self._service_lock:
             challenge = self._challenges.get(challenge_id)
         if challenge is None:
             raise DashboardError("验证码任务不存在或已完成", "challenge_missing", 404)
+        if user is not None:
+            self.require_account_access(int(challenge.account_id), user)
+        return challenge
+
+    def get_challenge(
+        self, challenge_id: str, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        challenge = self._require_challenge(challenge_id, user)
         return self._challenge_summary(challenge, include_image=True)
 
-    def refresh_challenge(self, challenge_id: str) -> Dict[str, Any]:
-        with self._service_lock:
-            challenge = self._challenges.get(challenge_id)
-        if challenge is None:
-            raise DashboardError("验证码任务不存在或已完成", "challenge_missing", 404)
+    def refresh_challenge(
+        self, challenge_id: str, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        challenge = self._require_challenge(challenge_id, user)
         if challenge.kind == "login":
             if challenge.client is None:
                 raise DashboardError("登录会话已经失效", "monitor_session_missing", 409)
@@ -771,19 +846,20 @@ class DashboardService:
         challenge.created_monotonic = time.monotonic()
         return self._challenge_summary(challenge, include_image=True)
 
-    def submit_challenge(self, challenge_id: str, code: str) -> Dict[str, Any]:
-        with self._service_lock:
-            challenge = self._challenges.get(challenge_id)
-        if challenge is None:
-            raise DashboardError("验证码任务不存在或已完成", "challenge_missing", 404)
+    def submit_challenge(
+        self, challenge_id: str, code: str, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        challenge = self._require_challenge(challenge_id, user)
         if time.monotonic() - challenge.created_monotonic > 120:
-            self.refresh_challenge(challenge_id)
+            self.refresh_challenge(challenge_id, user)
             raise DashboardError("验证码已过期，已自动换一张", "captcha_expired", 409)
         if challenge.kind == "selection":
-            return self._submit_selection_challenge(challenge, code)
-        return self._submit_login_challenge(challenge, code)
+            return self._submit_selection_challenge(challenge, code, user)
+        return self._submit_login_challenge(challenge, code, user)
 
-    def _submit_login_challenge(self, challenge: ManualChallenge, code: str) -> Dict[str, Any]:
+    def _submit_login_challenge(
+        self, challenge: ManualChallenge, code: str, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         account = self._require_account(challenge.account_id)
         client = challenge.client
         if client is None:
@@ -837,13 +913,15 @@ class DashboardService:
             {"context": challenge.context},
             challenge.account_id,
         )
-        return self.get_state(challenge.account_id)
+        return self.get_state(challenge.account_id, user)
 
     def create_selection_challenge(
         self,
         account_id: int,
         teaching_class_id: str,
+        user: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        self.require_account_access(account_id, user)
         target = next(
             (
                 item
@@ -883,6 +961,7 @@ class DashboardService:
         self,
         challenge: ManualChallenge,
         code: str,
+        user: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         course = self.db.get_account_course(
             challenge.account_id,
@@ -913,7 +992,7 @@ class DashboardService:
             raise DashboardError("验证码错误，已自动换一张", "captcha_invalid", 409)
         with self._service_lock:
             self._challenges.pop(challenge.challenge_id, None)
-        return self.get_state(challenge.account_id)
+        return self.get_state(challenge.account_id, user)
 
     def _clear_account_challenges(self, account_id: int) -> None:
         with self._service_lock:
@@ -941,6 +1020,7 @@ class DashboardService:
         account_id: int,
         resume: bool = False,
         stagger_seconds: float = 0.0,
+        user: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         account = self._require_account(account_id)
         if account["status"] != "verified":
@@ -987,10 +1067,12 @@ class DashboardService:
             account_id=account_id,
         )
         notify("{} 已启动监控".format(account["label"]), "正在监控 {} 门公选课".format(len(targets)), sound=False)
-        return self.get_state(account_id)
+        return self.get_state(account_id, user)
 
-    def start_all_monitors(self) -> Dict[str, Any]:
-        accounts = [account for account in self.db.list_accounts() if account["enabled"]]
+    def start_all_monitors(self, user: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        accounts = [
+            account for account in self._visible_accounts(user) if account["enabled"]
+        ]
         if not accounts:
             raise DashboardError("没有已启用的账号", "accounts_empty")
         spacing = max(0.75, float(self.db.get_setting("request_spacing_seconds", 1.2)))
@@ -1015,9 +1097,11 @@ class DashboardService:
                 )
         if not started:
             raise DashboardError("没有账号满足启动条件", "no_monitor_started", 409, {"skipped": skipped})
-        return self.get_state()
+        return self.get_state(user=user)
 
-    def stop_account_monitor(self, account_id: int) -> Dict[str, Any]:
+    def stop_account_monitor(
+        self, account_id: int, user: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         self._require_account(account_id)
         if not self._account_is_active(account_id):
             raise DashboardError("该账号当前没有正在运行的监控", "monitor_not_running", 409)
@@ -1026,19 +1110,19 @@ class DashboardService:
         runtime.stop_event.set()
         runtime.login_ready.set()
         self._emit("warning", "monitor_stopping", "正在停止监控", account_id=account_id)
-        return self.get_state(account_id)
+        return self.get_state(account_id, user)
 
-    def stop_all_monitors(self) -> Dict[str, Any]:
+    def stop_all_monitors(self, user: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         active = [
             int(account["id"])
-            for account in self.db.list_accounts()
+            for account in self._visible_accounts(user)
             if account["monitor_status"] in ACTIVE_MONITOR_STATES
         ]
         if not active:
             raise DashboardError("当前没有正在运行的监控", "monitor_not_running", 409)
         for account_id in active:
             self.stop_account_monitor(account_id)
-        return self.get_state()
+        return self.get_state(user=user)
 
     def _login_for_worker(
         self,
@@ -1592,8 +1676,12 @@ class DashboardService:
             "monitor": monitor,
         }
 
-    def get_state(self, account_id: Optional[int] = None) -> Dict[str, Any]:
-        raw_accounts = self.db.list_accounts()
+    def get_state(
+        self,
+        account_id: Optional[int] = None,
+        user: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        raw_accounts = self._visible_accounts(user)
         accounts = [self._account_payload(account) for account in raw_accounts]
         available_ids = {int(account["id"]) for account in raw_accounts}
         selected_id = int(account_id) if account_id is not None and int(account_id) in available_ids else None
@@ -1612,6 +1700,12 @@ class DashboardService:
                 "targets": self._target_payloads(selected_id),
                 "monitor": self.db.get_account_monitor(selected_id),
             }
+        visible_events = [
+            event
+            for event in self.db.list_events(200)
+            if event.get("account_id") is None
+            or int(event["account_id"]) in available_ids
+        ]
         return {
             "settings": {
                 "base_url": str(settings.get("base_url") or ""),
@@ -1632,12 +1726,14 @@ class DashboardService:
             "accounts": accounts,
             "selected_account_id": selected_id,
             "workspace": workspace,
-            "events": self.db.list_events(200),
-            "challenges": self.list_challenges(),
+            "events": visible_events,
+            "challenges": self.list_challenges(user),
         }
 
-    def export_courses(self, account_id: int, output: Path) -> Path:
-        self._require_account(account_id)
+    def export_courses(
+        self, account_id: int, output: Path, user: Optional[Dict[str, Any]] = None
+    ) -> Path:
+        self.require_account_access(account_id, user)
         courses = self.db.list_account_courses(account_id)
         if not courses:
             raise DashboardError("该账号还没有课程数据，请先刷新", "courses_empty")

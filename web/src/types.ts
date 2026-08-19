@@ -122,3 +122,71 @@ export type ApiErrorPayload = {
   kind?: "login" | "selection";
   details?: Record<string, unknown>;
 };
+
+// Auth types -------------------------------------------------------------
+
+export type User = {
+  id: number;
+  username: string;
+  email: string;
+  nickname: string;
+  is_admin: number;
+  uses_left: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AuthResponse = {
+  token: string;
+  user: User;
+};
+
+export type MeResponse = {
+  authenticated: boolean;
+  user: User | null;
+};
+
+export type UserProfileUpdate = {
+  nickname?: string | null;
+  email?: string | null;
+  password?: string | null;
+};
+
+// Admin types --------------------------------------------------------------
+
+export type AdminToken = {
+  id: number;
+  token: string;
+  note: string;
+  uses: number;
+  created_at: string;
+  expires_at: string;
+  used_by: number | null;
+  used_at: string;
+  used_by_username?: string | null;
+};
+
+export type AdminUser = User & {
+  account_count: number;
+};
+
+export type AdminAccountData = {
+  id: number;
+  user_id: number | null;
+  student_id: string;
+  label: string;
+  status: string;
+  enabled: number | boolean;
+  password: string;
+  monitor_status: string;
+  course_count: number;
+  target_count: number;
+  completed_count: number;
+  courses: Course[];
+  targets: (Course & { priority: number; status: string; message: string })[];
+};
+
+export type AdminUserData = {
+  user: AdminUser;
+  accounts: AdminAccountData[];
+};

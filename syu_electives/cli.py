@@ -54,6 +54,33 @@ def build_parser() -> argparse.ArgumentParser:
     web_parser = subparsers.add_parser("web", help="启动本地网页控制台")
     web_parser.add_argument("--port", type=int, default=8765, help="本地端口（默认: 8765）")
     web_parser.add_argument("--no-open", action="store_true", help="启动后不自动打开浏览器")
+
+    token_parser = subparsers.add_parser("token", help="管理员生成注册令牌")
+    token_parser.add_argument("--note", default="", help="令牌备注（如发放对象）")
+    token_parser.add_argument(
+        "--expires-days",
+        type=float,
+        default=0,
+        help="令牌有效天数（0 = 永不过期，默认: 0）",
+    )
+    token_parser.add_argument(
+        "--count",
+        type=int,
+        default=1,
+        help="一次生成的令牌数量（默认: 1）",
+    )
+
+    admin_parser = subparsers.add_parser("admin", help="管理员账号管理")
+    admin_parser.add_argument(
+        "--promote",
+        default="",
+        help="将指定用户名的用户提升为管理员",
+    )
+    admin_parser.add_argument(
+        "--demote",
+        default="",
+        help="取消指定用户名的管理员身份",
+    )
     return parser
 
 
@@ -200,6 +227,50 @@ def command_web(port: int, no_open: bool) -> int:
     return 0
 
 
+def command_token(note: str, expires_days: float, count: int) -> int:
+    from .database import DashboardDatabase
+
+    if count < 1 or count > 50:
+        raise SyuError("生成数量必须在 1 到 50 之间")
+    db = DashboardDatabase()
+    expires_at = ""
+    if expires_days > 0:
+        from datetime import datetime, timedelta
+        tz = datetime.now().astimezone()
+        expires_at = (tz + timedelta(days=expires_days)).isoformat(timespec="seconds")
+    print("正在生成 {} 个注册令牌：".format(count))
+    for _ in range(count):
+        row = db.create_registration_token(note=note, expires_at=expires_at)
+        token = row["token"]
+        expiry_hint = "（永久）" if not expires_at else "（到期: {}）".format(expires_at)
+        note_hint = "  备注: {}".format(note) if note else ""
+        print("  {}{}{}".format(token, expiry_hint, note_hint))
+    print("请将以上令牌发放给需要注册的用户。")
+    return 0
+
+
+def command_admin(promote: str, demote: str) -> int:
+    from .database import DashboardDatabase
+
+    if not promote and not demote:
+        print("用法：python3 -m syu_electives admin --promote 用户名")
+        return 1
+    db = DashboardDatabase()
+    if promote:
+        user = db.get_user_by_username(promote)
+        if user is None:
+            raise SyuError("用户不存在: {}".format(promote))
+        db.set_user_admin(int(user["id"]), True)
+        print("已将 {} 提升为管理员。".format(promote))
+    if demote:
+        user = db.get_user_by_username(demote)
+        if user is None:
+            raise SyuError("用户不存在: {}".format(demote))
+        db.set_user_admin(int(user["id"]), False)
+        print("已取消 {} 的管理员身份。".format(demote))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -216,6 +287,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return command_watch(args.config, args.yes, args.dry_run, args.reset_state)
         if args.command == "web":
             return command_web(args.port, args.no_open)
+        if args.command == "token":
+            return command_token(args.note, args.expires_days, args.count)
+        if args.command == "admin":
+            return command_admin(args.promote, args.demote)
         parser.error("未知命令")
         return 2
     except KeyboardInterrupt:

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -8,6 +11,26 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from .config import DEFAULT_BASE_URL, DEFAULT_TIMEZONE
 from .models import Course
+
+
+def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    """使用 PBKDF2-HMAC-SHA256 哈希密码。"""
+    if salt is None:
+        salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return salt.hex() + "$" + dk.hex()
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    """验证密码是否匹配。"""
+    try:
+        salt_hex, hash_hex = stored_hash.split("$", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(hash_hex)
+    except (ValueError, TypeError):
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return hmac.compare_digest(dk, expected)
 
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "dashboard.sqlite3"
@@ -53,6 +76,20 @@ class DashboardDatabase:
         with self.connect() as connection:
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    email TEXT NOT NULL DEFAULT '',
+                    password_hash TEXT NOT NULL,
+                    nickname TEXT NOT NULL DEFAULT '',
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    uses_left INTEGER NOT NULL DEFAULT 30,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS users_username_idx ON users(username);
+
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value_json TEXT NOT NULL,
@@ -109,7 +146,8 @@ class DashboardDatabase:
 
                 CREATE TABLE IF NOT EXISTS accounts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    student_id TEXT NOT NULL UNIQUE,
+                    user_id INTEGER,
+                    student_id TEXT NOT NULL,
                     label TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     enabled INTEGER NOT NULL DEFAULT 1,
@@ -117,7 +155,8 @@ class DashboardDatabase:
                     last_refresh TEXT NOT NULL DEFAULT '',
                     round_name TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS account_courses (
@@ -167,6 +206,18 @@ class DashboardDatabase:
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS registration_tokens (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    token TEXT NOT NULL UNIQUE,
+                    note TEXT NOT NULL DEFAULT '',
+                    uses INTEGER NOT NULL DEFAULT 30,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL DEFAULT '',
+                    used_by INTEGER,
+                    used_at TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY(used_by) REFERENCES users(id) ON DELETE SET NULL
+                );
                 """
             )
             event_columns = {
@@ -175,6 +226,59 @@ class DashboardDatabase:
             }
             if "account_id" not in event_columns:
                 connection.execute("ALTER TABLE events ADD COLUMN account_id INTEGER")
+
+            account_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(accounts)").fetchall()
+            }
+            if "user_id" not in account_columns:
+                connection.execute("ALTER TABLE accounts ADD COLUMN user_id INTEGER")
+            try:
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS accounts_user_student_idx
+                        ON accounts(user_id, student_id)
+                        WHERE user_id IS NOT NULL
+                    """
+                )
+            except sqlite3.OperationalError:
+                pass
+
+            # 用户表迁移：管理员标记 + 剩余使用次数
+            user_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "is_admin" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"
+                )
+            if "uses_left" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN uses_left INTEGER NOT NULL DEFAULT 30"
+                )
+            # 令牌表迁移：使用次数
+            token_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(registration_tokens)"
+                ).fetchall()
+            }
+            if "uses" not in token_columns:
+                connection.execute(
+                    "ALTER TABLE registration_tokens ADD COLUMN uses INTEGER NOT NULL DEFAULT 30"
+                )
+            # 若系统中还没有任何管理员，则将最早注册的用户提升为管理员
+            admin_count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE is_admin = 1"
+                ).fetchone()[0]
+            )
+            if admin_count == 0:
+                connection.execute(
+                    "UPDATE users SET is_admin = 1 "
+                    "WHERE id = (SELECT MIN(id) FROM users)"
+                )
             connection.execute(
                 """
                 INSERT OR IGNORE INTO monitor(
@@ -582,16 +686,17 @@ class DashboardDatabase:
         label: str,
         status: str = "pending",
         enabled: bool = True,
+        user_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = utc_now()
         with self.connect() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO accounts(
-                    student_id, label, status, enabled, created_at, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?)
+                    student_id, label, status, enabled, user_id, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?)
                 """,
-                (student_id, label, status, int(enabled), now, now),
+                (student_id, label, status, int(enabled), user_id, now, now),
             )
             account_id = int(cursor.lastrowid)
             connection.execute(
@@ -1002,3 +1107,300 @@ class DashboardDatabase:
                     (utc_now(), *active),
                 )
         return account_ids
+
+    # User auth ---------------------------------------------------------------
+
+    _USER_COLUMNS = "id, username, email, nickname, is_admin, uses_left, created_at, updated_at"
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        email: str = "",
+        nickname: str = "",
+        is_admin: int = 0,
+        uses_left: int = 30,
+    ) -> Dict[str, Any]:
+        """创建新用户，返回用户信息（不含密码哈希）。"""
+        now = utc_now()
+        clean_username = str(username or "").strip()
+        clean_email = str(email or "").strip()
+        clean_nickname = str(nickname or "").strip()
+        if len(clean_username) < 3:
+            raise ValueError("用户名至少需要 3 个字符")
+        if len(password) < 6:
+            raise ValueError("密码至少需要 6 个字符")
+        password_hash = _hash_password(password)
+        with self.connect() as connection:
+            # 检查用户名是否已存在
+            exists = connection.execute(
+                "SELECT id FROM users WHERE username = ?", (clean_username,)
+            ).fetchone()
+            if exists:
+                raise ValueError("用户名已被占用")
+            cursor = connection.execute(
+                """
+                INSERT INTO users(
+                    username, email, password_hash, nickname,
+                    is_admin, uses_left, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_username,
+                    clean_email,
+                    password_hash,
+                    clean_nickname,
+                    int(is_admin),
+                    int(uses_left),
+                    now,
+                    now,
+                ),
+            )
+            user_id = int(cursor.lastrowid)
+        user = self.get_user(user_id)
+        if user is None:
+            raise RuntimeError("用户创建失败")
+        return user
+
+    def get_user(self, user_id: int) -> Optional[Dict[str, Any]]:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT {} FROM users WHERE id = ?".format(self._USER_COLUMNS),
+                (user_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_user_by_username(self, username: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT {} FROM users WHERE username = ?".format(self._USER_COLUMNS),
+                (str(username or "").strip(),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def verify_user_password(self, username: str, password: str) -> Optional[Dict[str, Any]]:
+        """验证用户名+密码，成功返回用户信息，失败返回 None。"""
+        clean_username = str(username or "").strip()
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT id, username, email, nickname, is_admin, uses_left, "
+                "password_hash, created_at, updated_at FROM users WHERE username = ?",
+                (clean_username,),
+            ).fetchone()
+        if row is None:
+            return None
+        stored_hash = str(row["password_hash"] or "")
+        if not _verify_password(password, stored_hash):
+            return None
+        return {
+            "id": int(row["id"]),
+            "username": row["username"],
+            "email": row["email"],
+            "nickname": row["nickname"],
+            "is_admin": int(row["is_admin"] or 0),
+            "uses_left": int(row["uses_left"] if row["uses_left"] is not None else 0),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_users(self) -> List[Dict[str, Any]]:
+        """列出所有用户（含账号数量统计）。"""
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT u.id, u.username, u.email, u.nickname, u.is_admin, u.uses_left,
+                       u.created_at, u.updated_at,
+                       (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS account_count
+                FROM users u ORDER BY u.id
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_user_admin(self, user_id: int, is_admin: bool) -> Dict[str, Any]:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE users SET is_admin = ?, updated_at = ? WHERE id = ?",
+                (1 if is_admin else 0, utc_now(), int(user_id)),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("用户不存在")
+        user = self.get_user(user_id)
+        if user is None:
+            raise ValueError("用户不存在")
+        return user
+
+    def set_user_uses_left(self, user_id: int, uses_left: int) -> Dict[str, Any]:
+        """设置用户剩余使用次数（-1 表示不限次数）。"""
+        value = int(uses_left)
+        if value < -1:
+            value = 0
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE users SET uses_left = ?, updated_at = ? WHERE id = ?",
+                (value, utc_now(), int(user_id)),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("用户不存在")
+        user = self.get_user(user_id)
+        if user is None:
+            raise ValueError("用户不存在")
+        return user
+
+    def consume_user_use(self, user_id: int) -> Dict[str, Any]:
+        """消耗一次使用次数并返回最新用户信息（不限次数时不扣减）。"""
+        user = self.get_user(user_id)
+        if user is None:
+            raise ValueError("用户不存在")
+        left = int(user.get("uses_left") or 0)
+        if left > 0:
+            with self.connect() as connection:
+                connection.execute(
+                    "UPDATE users SET uses_left = ?, updated_at = ? WHERE id = ?",
+                    (left - 1, utc_now(), int(user_id)),
+                )
+            user = self.get_user(user_id) or user
+        return user
+
+    def update_user(
+        self,
+        user_id: int,
+        *,
+        email: Optional[str] = None,
+        nickname: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        updates: Dict[str, Any] = {}
+        if email is not None:
+            updates["email"] = str(email or "").strip()
+        if nickname is not None:
+            updates["nickname"] = str(nickname or "").strip()
+        if password is not None:
+            if len(password) < 6:
+                raise ValueError("密码至少需要 6 个字符")
+            updates["password_hash"] = _hash_password(password)
+        if not updates:
+            user = self.get_user(user_id)
+            if user is None:
+                raise ValueError("用户不存在")
+            return user
+        updates["updated_at"] = utc_now()
+        assignments = ", ".join("{} = ?".format(key) for key in updates)
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE users SET {} WHERE id = ?".format(assignments),
+                (*updates.values(), user_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("用户不存在")
+        user = self.get_user(user_id)
+        if user is None:
+            raise ValueError("用户不存在")
+        return user
+
+    # Registration tokens ----------------------------------------------------
+
+    @staticmethod
+    def _generate_token_string() -> str:
+        """生成一个形如 SYU-XXXXX-XXXXX-XXXXX 的随机注册令牌。"""
+        import secrets as _secrets
+        import string as _string
+        alphabet = _string.ascii_uppercase + _string.digits
+        parts = []
+        for _ in range(3):
+            parts.append("".join(_secrets.choice(alphabet) for _ in range(5)))
+        return "SYU-" + "-".join(parts)
+
+    def create_registration_token(
+        self,
+        note: str = "",
+        expires_at: str = "",
+        uses: int = 30,
+    ) -> Dict[str, Any]:
+        """生成一条注册令牌（附带授予的使用次数）并返回。"""
+        now = utc_now()
+        token = self._generate_token_string()
+        clean_note = str(note or "").strip()
+        clean_expires = str(expires_at or "").strip()
+        safe_uses = max(1, int(uses))
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO registration_tokens(token, note, uses, created_at, expires_at)
+                VALUES(?, ?, ?, ?, ?)
+                """,
+                (token, clean_note, safe_uses, now, clean_expires),
+            )
+            token_id = int(cursor.lastrowid)
+        return self.get_registration_token(token_id)
+
+    def get_registration_token(self, token_id: int) -> Optional[Dict[str, Any]]:
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT t.id, t.token, t.note, t.uses, t.created_at, t.expires_at,
+                          t.used_by, t.used_at, u.username AS used_by_username
+                   FROM registration_tokens t
+                   LEFT JOIN users u ON u.id = t.used_by
+                   WHERE t.id = ?""",
+                (token_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_registration_tokens(self) -> List[Dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT t.id, t.token, t.note, t.uses, t.created_at, t.expires_at,
+                          t.used_by, t.used_at, u.username AS used_by_username
+                   FROM registration_tokens t
+                   LEFT JOIN users u ON u.id = t.used_by
+                   ORDER BY t.id DESC"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_registration_token(self, token_id: int) -> bool:
+        """删除一条注册令牌。"""
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM registration_tokens WHERE id = ?", (int(token_id),)
+            )
+            return cursor.rowcount > 0
+
+    def validate_registration_token(self, token: str) -> Optional[Dict[str, Any]]:
+        """检查令牌是否有效（未被使用且未过期），返回令牌行或 None。"""
+        clean_token = str(token or "").strip()
+        if not clean_token:
+            return None
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT id, token, note, uses, created_at, expires_at, used_by, used_at
+                   FROM registration_tokens WHERE token = ?""",
+                (clean_token,),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["used_by"] is not None:
+            return None
+        expires = str(row["expires_at"] or "").strip()
+        if expires:
+            try:
+                from datetime import datetime as _dt
+                parsed = _dt.fromisoformat(expires)
+                if parsed < _dt.now().astimezone():
+                    return None
+            except (ValueError, TypeError):
+                pass
+        return dict(row)
+
+    def consume_registration_token(self, token: str, user_id: int) -> bool:
+        """将令牌标记为已使用。成功返回 True，令牌不存在/已用返回 False。"""
+        clean_token = str(token or "").strip()
+        if not clean_token:
+            return False
+        now = utc_now()
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """UPDATE registration_tokens
+                   SET used_by = ?, used_at = ?
+                   WHERE token = ? AND used_by IS NULL""",
+                (int(user_id), now, clean_token),
+            )
+            return cursor.rowcount > 0
