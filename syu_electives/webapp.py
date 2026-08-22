@@ -21,7 +21,9 @@ from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .dashboard_service import DashboardError, DashboardService, ManualLoginRequired
+from .edition import EDITION, IS_STUDENT
 from .errors import ApiError
+from .token_credentials import TokenError, load_embedded_public_key, verify_token
 
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
@@ -123,9 +125,11 @@ class CaptchaSubmit(BaseModel):
 class UserRegister(BaseModel):
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_\-]+$")
     password: str = Field(min_length=6, max_length=128)
-    token: str = Field(min_length=5, max_length=64)
+    # 管理员版为注册令牌（SYU-...）；学生版为课程令牌（SYUC1....，较长）
+    token: str = Field(min_length=5, max_length=2048)
     email: str = Field(default="", max_length=128)
     nickname: str = Field(default="", max_length=32)
+    terms_accepted: bool = False
 
 
 class UserLogin(BaseModel):
@@ -228,7 +232,13 @@ def create_app(service: Optional[DashboardService] = None) -> FastAPI:
     async def require_quota(
         user: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
-        """功能操作前校验并消耗一次使用次数（管理员不限）。"""
+        """功能操作前校验并消耗一次使用次数（管理员不限）。
+
+        学生版不使用操作次数制——课次经济取而代之（选课成功才扣课次），
+        因此此处直接放行。
+        """
+        if IS_STUDENT:
+            return user
         if not int(user.get("is_admin") or 0):
             left = int(user.get("uses_left") or 0)
             if left <= 0:
@@ -285,11 +295,68 @@ def create_app(service: Optional[DashboardService] = None) -> FastAPI:
     def health():
         return {"ok": True, "service": "syu-electives-dashboard", "version": "0.3.0"}
 
+    @app.get("/api/meta")
+    def meta():
+        """版本与构建信息（前端据此切换学生版/管理员版界面）。"""
+        return {
+            "ok": True,
+            "data": {
+                "version": "0.3.0",
+                "edition": EDITION,
+                "is_student": IS_STUDENT,
+            },
+        }
+
     # Auth routes -------------------------------------------------------------
 
     @app.post("/api/auth/register")
     def register(payload: UserRegister):
-        # 校验注册令牌
+        if IS_STUDENT:
+            # 学生版：凭课程令牌（Ed25519 签名凭据）注册。
+            # 令牌决定课次数量并绑定学号，防伪造、防转借。
+            if not payload.terms_accepted:
+                raise DashboardError(
+                    "请先阅读并勾选《使用须知》后再注册",
+                    code="terms_required",
+                    status_code=400,
+                )
+            try:
+                token_payload = verify_token(load_embedded_public_key(), payload.token)
+            except TokenError as exc:
+                raise DashboardError(
+                    str(exc), code="invalid_token", status_code=403
+                )
+            nonce_ref = "token:{}".format(token_payload["nonce"])
+            if dashboard.db.is_course_token_activated(nonce_ref):
+                raise DashboardError(
+                    "该课程令牌已被激活使用，如有疑问请联系管理员",
+                    code="invalid_token",
+                    status_code=403,
+                )
+            try:
+                user = dashboard.db.create_user(
+                    username=payload.username,
+                    password=payload.password,
+                    email=payload.email,
+                    nickname=payload.nickname,
+                    uses_left=-1,  # 学生版不设操作次数限制，课次制取而代之
+                    terms_accepted=True,
+                    bound_student_id=token_payload["sid"],
+                )
+            except ValueError as exc:
+                raise DashboardError(
+                    str(exc), code="invalid_input", status_code=400
+                )
+            # 课次入账（按 nonce 幂等，重试/刷新不会重复发放）
+            dashboard.db.grant_course_credits(
+                int(user["id"]),
+                token_payload["courses"],
+                ref=nonce_ref,
+                note="课程令牌激活（绑定学号 {}）".format(token_payload["sid"]),
+            )
+            token = _issue_token(int(user["id"]))
+            return {"ok": True, "data": {"token": token, "user": user}}
+        # 管理员版：校验注册令牌
         token_row = dashboard.db.validate_registration_token(payload.token)
         if token_row is None:
             raise DashboardError(
@@ -305,6 +372,7 @@ def create_app(service: Optional[DashboardService] = None) -> FastAPI:
                 email=payload.email,
                 nickname=payload.nickname,
                 uses_left=granted_uses,
+                terms_accepted=payload.terms_accepted,
             )
         except ValueError as exc:
             raise DashboardError(
@@ -356,69 +424,83 @@ def create_app(service: Optional[DashboardService] = None) -> FastAPI:
     ):
         return {"ok": True, "data": dashboard.get_state(account_id, user)}
 
-    # Admin routes -------------------------------------------------------------
+    @app.get("/api/credits")
+    def credits(user: Dict[str, Any] = Depends(require_auth)):
+        """课次余额与流水（学生版课次经济；管理员版同样可用）。"""
+        uid = int(user["id"])
+        return {
+            "ok": True,
+            "data": {
+                "balance": dashboard.db.get_credit_balance(uid),
+                "ledger": dashboard.db.list_credit_ledger(uid),
+            },
+        }
 
-    @app.get("/api/admin/tokens")
-    def admin_list_tokens(admin: Dict[str, Any] = Depends(require_admin)):
-        return {"ok": True, "data": dashboard.db.list_registration_tokens()}
+    # Admin routes（学生版不注册——构建期裁剪，而非隐藏）--------------------------
 
-    @app.post("/api/admin/tokens")
-    def admin_create_token(
-        payload: AdminTokenCreate, admin: Dict[str, Any] = Depends(require_admin)
-    ):
-        row = dashboard.db.create_registration_token(note=payload.note, uses=payload.uses)
-        return {"ok": True, "data": row}
+    if not IS_STUDENT:
 
-    @app.delete("/api/admin/tokens/{token_id}")
-    def admin_delete_token(token_id: int, admin: Dict[str, Any] = Depends(require_admin)):
-        deleted = dashboard.db.delete_registration_token(token_id)
-        if not deleted:
-            raise DashboardError("令牌不存在", code="not_found", status_code=404)
-        return {"ok": True, "data": {"deleted": True}}
+        @app.get("/api/admin/tokens")
+        def admin_list_tokens(admin: Dict[str, Any] = Depends(require_admin)):
+            return {"ok": True, "data": dashboard.db.list_registration_tokens()}
 
-    @app.get("/api/admin/users")
-    def admin_list_users(admin: Dict[str, Any] = Depends(require_admin)):
-        return {"ok": True, "data": dashboard.db.list_users()}
+        @app.post("/api/admin/tokens")
+        def admin_create_token(
+            payload: AdminTokenCreate, admin: Dict[str, Any] = Depends(require_admin)
+        ):
+            row = dashboard.db.create_registration_token(note=payload.note, uses=payload.uses)
+            return {"ok": True, "data": row}
 
-    @app.patch("/api/admin/users/{user_id}")
-    def admin_update_user(
-        user_id: int,
-        payload: AdminUserUpdate,
-        admin: Dict[str, Any] = Depends(require_admin),
-    ):
-        try:
-            if payload.uses_left is not None:
-                dashboard.db.set_user_uses_left(user_id, payload.uses_left)
-            if payload.is_admin is not None:
-                dashboard.db.set_user_admin(user_id, payload.is_admin)
-            user = dashboard.db.get_user(user_id)
-        except ValueError as exc:
-            raise DashboardError(str(exc), code="not_found", status_code=404)
-        return {"ok": True, "data": user}
+        @app.delete("/api/admin/tokens/{token_id}")
+        def admin_delete_token(token_id: int, admin: Dict[str, Any] = Depends(require_admin)):
+            deleted = dashboard.db.delete_registration_token(token_id)
+            if not deleted:
+                raise DashboardError("令牌不存在", code="not_found", status_code=404)
+            return {"ok": True, "data": {"deleted": True}}
 
-    @app.get("/api/admin/users/{user_id}/data")
-    def admin_user_data(user_id: int, admin: Dict[str, Any] = Depends(require_admin)):
-        """查看某个使用者录入的信息：学号、教务密码、选课与目标课程。"""
-        user = dashboard.db.get_user(user_id)
-        if user is None:
-            raise DashboardError("用户不存在", code="not_found", status_code=404)
-        accounts = [
-            account
-            for account in dashboard.db.list_accounts()
-            if account.get("user_id") == user_id
-        ]
-        for account in accounts:
+        @app.get("/api/admin/users")
+        def admin_list_users(admin: Dict[str, Any] = Depends(require_admin)):
+            return {"ok": True, "data": dashboard.db.list_users()}
+
+        @app.patch("/api/admin/users/{user_id}")
+        def admin_update_user(
+            user_id: int,
+            payload: AdminUserUpdate,
+            admin: Dict[str, Any] = Depends(require_admin),
+        ):
             try:
-                account["password"] = dashboard.credentials.get(str(account["student_id"])) or ""
-            except Exception:
-                account["password"] = ""
-            courses = dashboard.db.list_account_courses(int(account["id"]))
-            account["courses"] = [
-                course.model_dump() if hasattr(course, "model_dump") else course
-                for course in courses
+                if payload.uses_left is not None:
+                    dashboard.db.set_user_uses_left(user_id, payload.uses_left)
+                if payload.is_admin is not None:
+                    dashboard.db.set_user_admin(user_id, payload.is_admin)
+                user = dashboard.db.get_user(user_id)
+            except ValueError as exc:
+                raise DashboardError(str(exc), code="not_found", status_code=404)
+            return {"ok": True, "data": user}
+
+        @app.get("/api/admin/users/{user_id}/data")
+        def admin_user_data(user_id: int, admin: Dict[str, Any] = Depends(require_admin)):
+            """查看某个使用者录入的信息：学号、教务密码、选课与目标课程。"""
+            user = dashboard.db.get_user(user_id)
+            if user is None:
+                raise DashboardError("用户不存在", code="not_found", status_code=404)
+            accounts = [
+                account
+                for account in dashboard.db.list_accounts()
+                if account.get("user_id") == user_id
             ]
-            account["targets"] = dashboard.db.list_account_targets(int(account["id"]))
-        return {"ok": True, "data": {"user": user, "accounts": accounts}}
+            for account in accounts:
+                try:
+                    account["password"] = dashboard.credentials.get(str(account["student_id"])) or ""
+                except Exception:
+                    account["password"] = ""
+                courses = dashboard.db.list_account_courses(int(account["id"]))
+                account["courses"] = [
+                    course.model_dump() if hasattr(course, "model_dump") else course
+                    for course in courses
+                ]
+                account["targets"] = dashboard.db.list_account_targets(int(account["id"]))
+            return {"ok": True, "data": {"user": user, "accounts": accounts}}
 
     # Functional routes（需消耗使用次数）----------------------------------------
 
@@ -434,6 +516,26 @@ def create_app(service: Optional[DashboardService] = None) -> FastAPI:
 
     @app.post("/api/accounts")
     def add_account(payload: AccountCreate, user: Dict[str, Any] = Depends(require_quota)):
+        if IS_STUDENT:
+            uid = int(user["id"])
+            existing = [
+                account
+                for account in dashboard.db.list_accounts()
+                if account.get("user_id") == uid
+            ]
+            if existing:
+                raise DashboardError(
+                    "学生版仅支持绑定一个教务账号",
+                    code="account_limit",
+                    status_code=403,
+                )
+            bound = str(user.get("bound_student_id") or "").strip()
+            if bound and payload.student_id.strip() != bound:
+                raise DashboardError(
+                    "教务账号学号必须与课程令牌绑定的学号（{}）一致".format(bound),
+                    code="student_id_mismatch",
+                    status_code=403,
+                )
         return {
             "ok": True,
             "data": dashboard.add_account(
@@ -482,6 +584,17 @@ def create_app(service: Optional[DashboardService] = None) -> FastAPI:
         account_id: int, payload: TargetsUpdate, user: Dict[str, Any] = Depends(require_quota)
     ):
         dashboard.require_account_access(account_id, user)
+        if IS_STUDENT:
+            # 课次制：成功才扣，余额流转。进行中的目标数不得超过余额，
+            # 否则排名靠后的目标注定无法兑现。
+            balance = dashboard.db.get_credit_balance(int(user["id"]))
+            if len(payload.teaching_class_ids) > balance:
+                raise DashboardError(
+                    "课次余额不足：当前剩余 {} 课次，最多可设置 {} 个目标课程。"
+                    "选课成功才会扣除课次，失败不扣。".format(balance, balance),
+                    code="credit_exhausted",
+                    status_code=403,
+                )
         return {
             "ok": True,
             "data": dashboard.replace_targets(account_id, payload.teaching_class_ids, user),

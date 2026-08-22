@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from .config import DEFAULT_BASE_URL, DEFAULT_TIMEZONE
+from .edition import IS_STUDENT
 from .models import Course
 
 
@@ -218,6 +219,25 @@ class DashboardDatabase:
                     used_at TEXT NOT NULL DEFAULT '',
                     FOREIGN KEY(used_by) REFERENCES users(id) ON DELETE SET NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS course_credits (
+                    user_id INTEGER PRIMARY KEY,
+                    balance INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS credit_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    delta INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    ref TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(user_id, kind, ref),
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
                 """
             )
             event_columns = {
@@ -257,6 +277,14 @@ class DashboardDatabase:
                 connection.execute(
                     "ALTER TABLE users ADD COLUMN uses_left INTEGER NOT NULL DEFAULT 30"
                 )
+            if "terms_accepted_at" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN terms_accepted_at TEXT NOT NULL DEFAULT ''"
+                )
+            if "bound_student_id" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN bound_student_id TEXT NOT NULL DEFAULT ''"
+                )
             # 令牌表迁移：使用次数
             token_columns = {
                 row["name"]
@@ -268,13 +296,15 @@ class DashboardDatabase:
                 connection.execute(
                     "ALTER TABLE registration_tokens ADD COLUMN uses INTEGER NOT NULL DEFAULT 30"
                 )
-            # 若系统中还没有任何管理员，则将最早注册的用户提升为管理员
+            # 管理员版：若系统中还没有任何管理员，则将最早注册的用户提升为管理员。
+            # 学生版绝不自举管理员——否则每个新安装的第一个用户都能给自己发令牌，
+            # 课次经济体系当天自爆。
             admin_count = int(
                 connection.execute(
                     "SELECT COUNT(*) FROM users WHERE is_admin = 1"
                 ).fetchone()[0]
             )
-            if admin_count == 0:
+            if admin_count == 0 and not IS_STUDENT:
                 connection.execute(
                     "UPDATE users SET is_admin = 1 "
                     "WHERE id = (SELECT MIN(id) FROM users)"
@@ -1110,7 +1140,10 @@ class DashboardDatabase:
 
     # User auth ---------------------------------------------------------------
 
-    _USER_COLUMNS = "id, username, email, nickname, is_admin, uses_left, created_at, updated_at"
+    _USER_COLUMNS = (
+        "id, username, email, nickname, is_admin, uses_left, "
+        "terms_accepted_at, bound_student_id, created_at, updated_at"
+    )
 
     def create_user(
         self,
@@ -1120,6 +1153,8 @@ class DashboardDatabase:
         nickname: str = "",
         is_admin: int = 0,
         uses_left: int = 30,
+        terms_accepted: bool = False,
+        bound_student_id: str = "",
     ) -> Dict[str, Any]:
         """创建新用户，返回用户信息（不含密码哈希）。"""
         now = utc_now()
@@ -1142,16 +1177,19 @@ class DashboardDatabase:
                 """
                 INSERT INTO users(
                     username, email, password_hash, nickname,
-                    is_admin, uses_left, created_at, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    is_admin, uses_left, terms_accepted_at, bound_student_id,
+                    created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_username,
                     clean_email,
                     password_hash,
                     clean_nickname,
-                    int(is_admin),
+                    1 if (is_admin and not IS_STUDENT) else 0,
                     int(uses_left),
+                    now if terms_accepted else "",
+                    str(bound_student_id or "").strip(),
                     now,
                     now,
                 ),
@@ -1184,6 +1222,7 @@ class DashboardDatabase:
         with self.connect() as connection:
             row = connection.execute(
                 "SELECT id, username, email, nickname, is_admin, uses_left, "
+                "terms_accepted_at, bound_student_id, "
                 "password_hash, created_at, updated_at FROM users WHERE username = ?",
                 (clean_username,),
             ).fetchone()
@@ -1199,6 +1238,8 @@ class DashboardDatabase:
             "nickname": row["nickname"],
             "is_admin": int(row["is_admin"] or 0),
             "uses_left": int(row["uses_left"] if row["uses_left"] is not None else 0),
+            "terms_accepted_at": row["terms_accepted_at"],
+            "bound_student_id": row["bound_student_id"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1209,6 +1250,7 @@ class DashboardDatabase:
             rows = connection.execute(
                 """
                 SELECT u.id, u.username, u.email, u.nickname, u.is_admin, u.uses_left,
+                       u.terms_accepted_at, u.bound_student_id,
                        u.created_at, u.updated_at,
                        (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS account_count
                 FROM users u ORDER BY u.id
@@ -1260,6 +1302,102 @@ class DashboardDatabase:
                 )
             user = self.get_user(user_id) or user
         return user
+
+    # Course credits（学生版课次经济） ----------------------------------------
+
+    def get_credit_balance(self, user_id: int) -> int:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT balance FROM course_credits WHERE user_id = ?",
+                (int(user_id),),
+            ).fetchone()
+        return int(row["balance"]) if row is not None else 0
+
+    def is_course_token_activated(self, ref: str) -> bool:
+        """检查课程令牌（按 nonce 引用）是否已在本机激活过，与激活者无关。"""
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM credit_ledger WHERE kind = 'grant' AND ref = ? LIMIT 1",
+                (str(ref),),
+            ).fetchone()
+        return row is not None
+
+    def grant_course_credits(
+        self, user_id: int, amount: int, ref: str, note: str = ""
+    ) -> int:
+        """发放课次（按 ref 幂等，重复激活同一令牌不重复入账）。返回最新余额。"""
+        now = utc_now()
+        safe_amount = max(0, int(amount))
+        with self.connect() as connection:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO credit_ledger(user_id, delta, kind, ref, note, created_at)
+                    VALUES(?, ?, 'grant', ?, ?, ?)
+                    """,
+                    (int(user_id), safe_amount, str(ref), str(note or ""), now),
+                )
+            except sqlite3.IntegrityError:
+                pass  # 同一令牌重复激活：幂等跳过，直接返回余额
+            else:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO course_credits(user_id, balance, updated_at)
+                    VALUES(?, 0, ?)
+                    """,
+                    (int(user_id), now),
+                )
+                connection.execute(
+                    """
+                    UPDATE course_credits SET balance = balance + ?, updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (safe_amount, now, int(user_id)),
+                )
+        return self.get_credit_balance(user_id)
+
+    def consume_course_credit(self, user_id: int, ref: str, note: str = "") -> bool:
+        """消耗一次课次（按 ref 幂等）。真正执行扣减返回 True，重复调用返回 False。"""
+        now = utc_now()
+        with self.connect() as connection:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO credit_ledger(user_id, delta, kind, ref, note, created_at)
+                    VALUES(?, -1, 'consume', ?, ?, ?)
+                    """,
+                    (int(user_id), str(ref), str(note or ""), now),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO course_credits(user_id, balance, updated_at)
+                VALUES(?, 0, ?)
+                """,
+                (int(user_id), now),
+            )
+            connection.execute(
+                """
+                UPDATE course_credits SET balance = MAX(balance - 1, 0), updated_at = ?
+                WHERE user_id = ?
+                """,
+                (now, int(user_id)),
+            )
+        return True
+
+    def list_credit_ledger(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, delta, kind, ref, note, created_at
+                FROM credit_ledger WHERE user_id = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (int(user_id), safe_limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def update_user(
         self,
